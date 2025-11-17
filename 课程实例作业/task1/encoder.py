@@ -28,7 +28,7 @@ def num_to_16bit(num):
 
 # ---------------------- 2. 修复的LZ77编码（确保与解码对称） ----------------------
 class LZ77:
-    def __init__(self, window_size=50, buffer_size=10):
+    def __init__(self, window_size=200, buffer_size=20):
         """增大window_size，提升重复序列匹配率；buffer_size适配大数据"""
         self.window_size = window_size
         self.buffer_size = buffer_size
@@ -114,7 +114,7 @@ if __name__ == "__main__":
     OUTPUT_CSV_PATH = "F:/课内资料/智能电网信息技术/课程实例作业/task1/encoded_data_fixed.csv"
     # ------------------------------------------------------
     
-    lz77 = LZ77(window_size=50, buffer_size=10)  # 增大window_size
+    lz77 = LZ77(window_size=200, buffer_size=20)  # 增大window_size
     hamming = HammingCode74()
     
     try:
