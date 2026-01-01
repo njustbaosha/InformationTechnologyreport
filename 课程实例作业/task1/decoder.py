@@ -1,188 +1,213 @@
 import pandas as pd
+import csv
+import os
+import ast
 
-# ---------------------- 1. 数据预处理 ----------------------
-def load_raw_data(file_path):
-    try:
-        df = pd.read_excel(file_path, engine='openpyxl')
-    except ImportError:
-        raise ImportError("请安装openpyxl：pip install openpyxl")
-    except FileNotFoundError:
-        raise FileNotFoundError(f"Excel未找到：{file_path}")
-    
-    col_name = 'GB_GBN_solar_generation_actual'
-    if col_name not in df.columns:
-        raise ValueError(f"Excel无列：{col_name}")
-    
-    data = df[col_name].dropna().tolist()
-    return [int(x) for x in data]
-
-def bit16_to_num(bit_str):
-    """16位二进制→整数（还原终止符-1）"""
-    num = int(bit_str, 2)
-    return -1 if num == 65535 else num  # 16位全1对应终止符-1
-
-# ---------------------- 2. 修复的LZ77解码（与编码对称） ----------------------
-class LZ77:
-    def __init__(self, window_size=50, buffer_size=10):
-        self.window_size = window_size
-        self.buffer_size = buffer_size
-        self.terminator = -1  # 与编码一致的终止符
-
-    def decode(self, encoded_triplets):
-        data = []
-        print(f"🔄 LZ77解码中（{len(encoded_triplets)}个三元组）...")
-        
-        for idx, (offset, length, next_val) in enumerate(encoded_triplets):
-            # 1. 复制重复序列（严格按编码时的window逻辑，若offset越界则报错提示编码问题）
-            if length > 0:
-                start_idx = len(data) - offset
-                if start_idx < 0:
-                    print(f"⚠️  三元组{idx}：offset={offset}超过已解码数据长度{len(data)}，跳过复制")
-                else:
-                    # 确保复制长度不超过已解码数据
-                    copy_len = min(length, len(data) - start_idx)
-                    if copy_len < length:
-                        print(f"⚠️  三元组{idx}：仅复制{copy_len}个字符（原长度{length}）")
-                    data.extend(data[start_idx:start_idx + copy_len])
-            
-            # 2. 添加next_val（遇到终止符则停止，避免添加无效数据）
-            if next_val == self.terminator:
-                print(f"✅ 遇到终止符，解码停止")
-                break
-            data.append(next_val)
-        
-        print(f"✅ LZ77解码完成：解码数据量={len(data)}")
-        return data
-
-# ---------------------- 3. 汉明码解码（不变，确保字符串处理） ----------------------
+# ---------------------- 1. Hamming Decoding ----------------------
 class HammingCode74:
     @staticmethod
     def decode_7bit(bit7_str):
-        # 强制字符串+补全7位
-        bit7_str = str(bit7_str).strip().zfill(7)[:7]
+        """
+        Decodes a 7-bit Hamming code string to 4 bits of data.
+        Corrects single bit errors.
+        Input format: p3 p2 d3 p1 d2 d1 d0
+        """
+        # Ensure we have a string of length 7
+        bit7_str = str(bit7_str).strip()
         if len(bit7_str) != 7:
-            raise ValueError(f"汉明码需7位，当前：{bit7_str}（长度{len(bit7_str)}）")
+            # Try to pad if it's short (though it shouldn't be if read correctly)
+            bit7_str = bit7_str.zfill(7)
+            if len(bit7_str) != 7:
+                 raise ValueError(f"Invalid Hamming code length: {len(bit7_str)}")
         
-        p3, p2, d3, p1, d2, d1, d0 = [int(c) for c in bit7_str]
-        # 计算校验和
+        # Parse bits
+        try:
+            bits = [int(c) for c in bit7_str]
+        except ValueError:
+             raise ValueError(f"Invalid Hamming code content: {bit7_str}")
+
+        p3, p2, d3, p1, d2, d1, d0 = bits
+        
+        # Calculate syndromes based on encoder logic:
+        # p3 = (d3 + d2 + d1) % 2  => p3 + d3 + d2 + d1 = 0
+        # p2 = (d3 + d2 + d0) % 2  => p2 + d3 + d2 + d0 = 0
+        # p1 = (d3 + d1 + d0) % 2  => p1 + d3 + d1 + d0 = 0
+        
         s3 = (p3 + d3 + d2 + d1) % 2
         s2 = (p2 + d3 + d2 + d0) % 2
         s1 = (p1 + d3 + d1 + d0) % 2
-        error_pos = s3 * 4 + s2 * 2 + s1 * 1
         
-        # 纠正错误
-        if error_pos != 0:
-            idx = 7 - error_pos
-            bit7_list = list(bit7_str)
-            bit7_list[idx] = '1' if bit7_list[idx] == '0' else '0'
-            p3, p2, d3, p1, d2, d1, d0 = [int(c) for c in bit7_list]
-        
+        # Syndrome vector (s3, s2, s1) maps to error position
+        error_pos = -1
+        if s3 == 1 and s2 == 1 and s1 == 1:
+            error_pos = 2 # d3
+        elif s3 == 1 and s2 == 1 and s1 == 0:
+            error_pos = 4 # d2
+        elif s3 == 1 and s2 == 0 and s1 == 1:
+            error_pos = 5 # d1
+        elif s3 == 0 and s2 == 1 and s1 == 1:
+            error_pos = 6 # d0
+        elif s3 == 1 and s2 == 0 and s1 == 0:
+            error_pos = 0 # p3
+        elif s3 == 0 and s2 == 1 and s1 == 0:
+            error_pos = 1 # p2
+        elif s3 == 0 and s2 == 0 and s1 == 1:
+            error_pos = 3 # p1
+            
+        if error_pos != -1:
+            # Flip the bit to correct error
+            bits[error_pos] = 1 - bits[error_pos]
+            # Update variables
+            p3, p2, d3, p1, d2, d1, d0 = bits
+            
         return f"{d3}{d2}{d1}{d0}"
 
-# ---------------------- 4. 解码流程（确保三元组解析正确） ----------------------
-def full_decode(encoded_csv_path, lz77, hamming, lz77_triplet_count):
-    # 读取CSV（强制字符串）
-    try:
-        df = pd.read_csv(encoded_csv_path, dtype={'hamming_code': str})
-        hamming_codes = df['hamming_code'].str.strip().dropna().tolist()
-    except FileNotFoundError:
-        raise FileNotFoundError(f"编码CSV未找到：{encoded_csv_path}")
-    except KeyError:
-        raise KeyError("CSV无列：hamming_code")
-    
-    # 校验汉明码数量
-    expected_count = 12 * lz77_triplet_count
-    if len(hamming_codes) != expected_count:
-        raise ValueError(f"汉明码数量不匹配：实际{len(hamming_codes)}，预期{expected_count}（12×{lz77_triplet_count}）")
-    print(f"✅ 读取汉明码：{len(hamming_codes)}个（符合预期）")
-    
-    # 解析三元组
-    lz77_triplets = []
-    print(f"🔄 汉明码解码中（{lz77_triplet_count}个三元组）...")
-    
-    for i in range(0, len(hamming_codes), 12):
-        # 解析offset（4个汉明码）
-        offset_parts = []
-        for j in range(4):
-            code = hamming_codes[i + j]
-            offset_parts.append(hamming.decode_7bit(code))
-        offset = bit16_to_num(''.join(offset_parts))
-        
-        # 解析length（4个汉明码）
-        length_parts = []
-        for j in range(4):
-            code = hamming_codes[i + 4 + j]
-            length_parts.append(hamming.decode_7bit(code))
-        length = bit16_to_num(''.join(length_parts))
-        
-        # 解析next_val（4个汉明码）
-        next_val_parts = []
-        for j in range(4):
-            code = hamming_codes[i + 8 + j]
-            next_val_parts.append(hamming.decode_7bit(code))
-        next_val = bit16_to_num(''.join(next_val_parts))
-        
-        lz77_triplets.append((offset, length, next_val))
-        if len(lz77_triplets) == lz77_triplet_count:
-            break
-    
-    # LZ77解码
-    decoded_data = lz77.decode(lz77_triplets)
-    return decoded_data
+# ---------------------- 2. LZ77 Decoding ----------------------
+class LZ77:
+    def __init__(self):
+        self.terminator = -1
 
-# ---------------------- 5. 一致性验证 ----------------------
-def verify_consistency(raw_data, decoded_data):
-    print("\n" + "="*50)
-    print("📊 数据一致性验证报告")
-    print("="*50)
-    print(f"原始数据量：{len(raw_data)}")
-    print(f"解码数据量：{len(decoded_data)}")
-    
-    # 若数据量不一致，直接提示
-    if len(decoded_data) != len(raw_data):
-        print(f"❌ 数据量不一致：解码比原始少{len(raw_data)-len(decoded_data)}个")
-        # 对比已解码的部分
-        min_len = min(len(raw_data), len(decoded_data))
-        diff_count = 0
-        print(f"\n❌ 前10处不一致位置：")
-        for idx in range(min_len):
-            if raw_data[idx] != decoded_data[idx]:
-                print(f"位置{idx}：原始={raw_data[idx]}, 解码={decoded_data[idx]}")
-                diff_count += 1
-                if diff_count >= 10:
-                    break
-        return False
-    else:
-        # 数据量一致，全量对比
-        is_consistent = raw_data == decoded_data
-        print(f"一致性结果：{'✅ 完全一致' if is_consistent else '❌ 存在不一致'}")
-        if not is_consistent:
-            print(f"\n❌ 前10处不一致位置：")
-            diff_count = 0
-            for idx in range(len(raw_data)):
-                if raw_data[idx] != decoded_data[idx]:
-                    print(f"位置{idx}：原始={raw_data[idx]}, 解码={decoded_data[idx]}")
-                    diff_count += 1
-                    if diff_count >= 10:
-                        break
-        return is_consistent
+    def decode(self, triplets):
+        """
+        Decodes a list of (offset, length, next_val) triplets.
+        """
+        decoded_chars = []
+        print(f"[INFO] LZ77 Decoding {len(triplets)} triplets...")
+        
+        for i, (offset, length, next_val) in enumerate(triplets):
+            # 1. Copy from history
+            if length > 0:
+                start_index = len(decoded_chars) - offset
+                if start_index < 0:
+                    print(f"[WARNING] Triplet {i}: Offset {offset} exceeds history length {len(decoded_chars)}. Clamping.")
+                    start_index = 0
+                
+                # Copy character by character to handle overlapping ranges (e.g. offset=1, length=5)
+                for _ in range(length):
+                    read_pos = len(decoded_chars) - offset
+                    if read_pos < 0:
+                         # Should not happen if start_index check passed, but safety first
+                         decoded_chars.append(' ') # Placeholder or error handling
+                    else:
+                        decoded_chars.append(decoded_chars[read_pos])
 
-# ---------------------- 主函数（配置路径和参数） ----------------------
-if __name__ == "__main__":
-    # ---------------------- 关键配置（必须与encode.py一致！） ----------------------
-    EXCEL_PATH = "F:/课内资料/智能电网信息技术/课程实例作业/task1/数据处理1.xlsx"
-    ENCODED_CSV_PATH = "F:/课内资料/智能电网信息技术/课程实例作业/task1/encoded_data_fixed.csv"
-    LZ77_TRIPLET_COUNT = 61833  # 从encode.py日志获取（必须准确！）
-    LZ77_WINDOW_SIZE = 50       # 与encode.py一致
-    LZ77_BUFFER_SIZE = 10      # 与encode.py一致
-    # --------------------------------------------------------------------------
+            # 2. Append next_val
+            if next_val == self.terminator:
+                print("[INFO] Terminator reached.")
+                break
+            
+            # next_val is an integer ASCII code
+            decoded_chars.append(chr(next_val))
+            
+        return "".join(decoded_chars)
+
+# ---------------------- 3. Helper Functions ----------------------
+def bit16_to_num(bit16_str):
+    """Converts 16-bit binary string to integer, handling -1 (65535)."""
+    if not bit16_str:
+        return 0
+    val = int(bit16_str, 2)
+    if val == 65535:
+        return -1
+    return val
+
+def load_encoded_csv(file_path):
+    if not os.path.exists(file_path):
+        raise FileNotFoundError(f"File not found: {file_path}")
     
-    lz77 = LZ77(window_size=LZ77_WINDOW_SIZE, buffer_size=LZ77_BUFFER_SIZE)
-    hamming = HammingCode74()
+    # Read as string to preserve leading zeros in Hamming codes
+    df = pd.read_csv(file_path, dtype={'hamming_code': str})
+    if 'hamming_code' not in df.columns:
+        raise ValueError("CSV missing 'hamming_code' column")
     
+    # Drop NaNs and ensure strings
+    codes = df['hamming_code'].dropna().astype(str).tolist()
+    return codes
+
+def save_decoded_data(data_str, output_path):
+    # Try to convert back to list if it looks like a list representation
+    # The encoder converted a list of ints to string: str([1, 2, 3])
     try:
-        raw_data = load_raw_data(EXCEL_PATH)
-        decoded_data = full_decode(ENCODED_CSV_PATH, lz77, hamming, LZ77_TRIPLET_COUNT)
-        verify_consistency(raw_data, decoded_data)
+        data_list = ast.literal_eval(data_str)
+        if isinstance(data_list, list):
+            # Save as CSV to match original input format
+            df = pd.DataFrame(data_list, columns=['GB_GBN_solar_generation_actual'])
+            df.to_csv(output_path, index=False)
+            print(f"[INFO] Successfully parsed list and saved decoded data to {output_path}")
+            return
     except Exception as e:
-        print(f"❌ 解码失败：{str(e)}")
+        print(f"[INFO] Could not parse as list ({e}), saving as raw text.")
+    
+    # Fallback: save as text
+    with open(output_path, 'w', encoding='utf-8') as f:
+        f.write(data_str)
+    print(f"[INFO] Saved decoded raw string to {output_path}")
+
+# ---------------------- Main ----------------------
+def main():
+    # Configure paths
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    ENCODED_PATH = os.path.join(current_dir, "encoded_data_fixed.csv")
+    DECODED_PATH = os.path.join(current_dir, "decoded_data.csv")
+    
+    print(f"[INFO] Input file: {ENCODED_PATH}")
+    print(f"[INFO] Output file: {DECODED_PATH}")
+    
+    try:
+        # 1. Load Hamming codes
+        hamming_codes = load_encoded_csv(ENCODED_PATH)
+        print(f"[INFO] Loaded {len(hamming_codes)} Hamming codes.")
+        
+        hamming = HammingCode74()
+        lz77 = LZ77()
+        
+        triplets = []
+        print("[INFO] Decoding Hamming codes to triplets...")
+        
+        # Process in chunks of 12
+        # Structure: [Offset(4 codes), Length(4 codes), NextVal(4 codes)]
+        
+        i = 0
+        total_codes = len(hamming_codes)
+        
+        while i + 12 <= total_codes:
+            # --- Decode Offset (16 bits) ---
+            offset_bits = ""
+            for j in range(4):
+                offset_bits += hamming.decode_7bit(hamming_codes[i+j])
+            offset = bit16_to_num(offset_bits)
+            
+            # --- Decode Length (16 bits) ---
+            length_bits = ""
+            for j in range(4):
+                length_bits += hamming.decode_7bit(hamming_codes[i+4+j])
+            length = bit16_to_num(length_bits)
+            
+            # --- Decode Next Val (16 bits) ---
+            val_bits = ""
+            for j in range(4):
+                val_bits += hamming.decode_7bit(hamming_codes[i+8+j])
+            next_val = bit16_to_num(val_bits)
+            
+            triplets.append((offset, length, next_val))
+            i += 12
+            
+            # Stop if terminator found
+            if next_val == -1:
+                break
+                
+        print(f"[INFO] Reconstructed {len(triplets)} triplets.")
+        
+        # 2. LZ77 Decode
+        decoded_str = lz77.decode(triplets)
+        
+        # 3. Save Result
+        save_decoded_data(decoded_str, DECODED_PATH)
+        
+    except Exception as e:
+        print(f"[ERROR] Decoding failed: {str(e)}")
+        import traceback
+        traceback.print_exc()
+
+if __name__ == "__main__":
+    main()

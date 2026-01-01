@@ -1,24 +1,28 @@
 import pandas as pd
 import csv
+import os
 
 # ---------------------- 1. 数据预处理 ----------------------
 def load_data(file_path):
     try:
-        df = pd.read_excel(file_path, engine='openpyxl')
-    except ImportError:
-        raise ImportError("请先安装openpyxl：pip install openpyxl")
+        df = pd.read_csv(file_path)
     except FileNotFoundError:
-        raise FileNotFoundError(f"Excel文件未找到：{file_path}")
+        raise FileNotFoundError(f"File not found: {file_path}")
+    except Exception as e:
+        raise Exception(f"Error reading file: {str(e)}")
     
     col_name = 'GB_GBN_solar_generation_actual'
     if col_name not in df.columns:
-        raise ValueError(f"Excel无列：{col_name}")
+        raise ValueError(f"CSV missing column: {col_name}")
     
-    data = df[col_name].dropna().tolist()
-    raw_int_data = [int(x) for x in data]
-    max_val = max(raw_int_data)
-    print(f"✅ 原始数据：最大值={max_val}，总量={len(raw_int_data)}")
-    return raw_int_data
+    # Fill NaN with 0
+    df[col_name] = df[col_name].fillna(0)
+    
+    data = df[col_name].astype(int).tolist()
+    str_data = str(data)
+    
+    print(f"[INFO] Raw Data: Total items={len(data)}, String length={len(str_data)}")
+    return str_data
 
 def num_to_16bit(num):
     """整数→16位二进制（支持-1作为终止符）"""
@@ -38,7 +42,7 @@ class LZ77:
         encoded = []
         i = 0
         n = len(data)
-        print(f"🔄 LZ77编码中（数据量：{n}）...")
+        print(f"[INFO] LZ77 Encoding (Data size: {n})...")
         
         while i < n:
             offset = 0
@@ -67,7 +71,7 @@ class LZ77:
             encoded.append((offset, length, next_val))
             i += length + 1  # 移动编码指针
         
-        print(f"✅ LZ77编码完成：{len(encoded)}个三元组，终止符={self.terminator}")
+        print(f"[INFO] LZ77 Encoding Complete: {len(encoded)} triplets, terminator={self.terminator}")
         return encoded
 
 # ---------------------- 3. 汉明码编码（不变） ----------------------
@@ -75,7 +79,7 @@ class HammingCode74:
     @staticmethod
     def encode_4bit(bit4):
         if len(bit4) != 4:
-            raise ValueError(f"需4位二进制，当前：{bit4}")
+            raise ValueError(f"Need 4 bits, got: {bit4}")
         d3, d2, d1, d0 = [int(c) for c in bit4]
         p3 = (d3 + d2 + d1) % 2
         p2 = (d3 + d2 + d0) % 2
@@ -87,10 +91,14 @@ class HammingCode74:
 def full_encode(data, lz77, hamming, output_csv):
     lz77_encoded = lz77.encode(data)
     hamming_encoded = []
-    print(f"🔄 汉明码编码中（{len(lz77_encoded)}个三元组）...")
+    print(f"[INFO] Hamming Encoding ({len(lz77_encoded)} triplets)...")
     
     for triplet in lz77_encoded:
         offset, length, next_val = triplet
+        
+        if isinstance(next_val, str):
+            next_val = ord(next_val)
+
         # 每个元素转16位二进制，拆4段
         for num in [offset, length, next_val]:
             bit16 = num_to_16bit(num)
@@ -104,23 +112,24 @@ def full_encode(data, lz77, hamming, output_csv):
         writer.writerow(['hamming_code'])
         writer.writerows(hamming_encoded)
     
-    print(f"✅ 编码文件：{output_csv}（{len(hamming_encoded)}个汉明码）")
+    print(f"[INFO] Encoded file: {output_csv} ({len(hamming_encoded)} hamming codes)")
     return lz77_encoded
 
 # ---------------------- 主函数（配置路径） ----------------------
 if __name__ == "__main__":
     # ---------------------- 配置路径 ----------------------
-    EXCEL_PATH = "F:/课内资料/智能电网信息技术/课程实例作业/task1/数据处理1.xlsx"
-    OUTPUT_CSV_PATH = "F:/课内资料/智能电网信息技术/课程实例作业/task1/encoded_data_fixed.csv"
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    DATA_PATH = os.path.join(current_dir, "实例作业1-待处理数据.csv")
+    OUTPUT_CSV_PATH = os.path.join(current_dir, "encoded_data_fixed.csv")
     # ------------------------------------------------------
     
     lz77 = LZ77(window_size=200, buffer_size=20)  # 增大window_size
     hamming = HammingCode74()
     
     try:
-        raw_data = load_data(EXCEL_PATH)
+        raw_data = load_data(DATA_PATH)
         lz77_encoded = full_encode(raw_data, lz77, hamming, OUTPUT_CSV_PATH)
         # 输出关键参数，供解码用
-        print(f"📌 解码需用参数：LZ77三元组数量={len(lz77_encoded)}, window_size=50, buffer_size=10")
+        print(f"[INFO] Decoding params: LZ77 triplets={len(lz77_encoded)}, window_size=50, buffer_size=10")
     except Exception as e:
-        print(f"❌ 编码失败：{str(e)}")
+        print(f"[ERROR] Encoding failed: {str(e)}")
